@@ -10,7 +10,9 @@ def box_area(boxes: np.ndarray) -> np.ndarray:
     Hộp suy biến hoặc không hợp lệ (x2 <= x1 hoặc y2 <= y1, ví dụ [-1, -1, -1, -1]) phải có diện tích bằng 0.0.
     """
     boxes = np.asarray(boxes, dtype=float)
-    return (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
+    w = np.clip(boxes[:, 2] - boxes[:, 0], 0.0, None)
+    h = np.clip(boxes[:, 3] - boxes[:, 1], 0.0, None)
+    return w * h
 
 
 def box_iou(boxes_a: np.ndarray, boxes_b: np.ndarray) -> np.ndarray:
@@ -23,7 +25,19 @@ def box_iou(boxes_a: np.ndarray, boxes_b: np.ndarray) -> np.ndarray:
         box_a = [[0, 0, 10, 10]], box_b = [[5, 0, 15, 10]]
         -> diện tích giao = 50, diện tích hợp = 100 + 100 - 50 = 150 -> IoU = 1/3 ≈ 0.333333.
     """
-    raise NotImplementedError("TODO CP2: box_iou")
+    a = np.asarray(boxes_a, dtype=float)
+    b = np.asarray(boxes_b, dtype=float)
+    area_a = box_area(a)
+    area_b = box_area(b)
+    ix1 = np.maximum(a[:, 0], b[:, 0])
+    iy1 = np.maximum(a[:, 1], b[:, 1])
+    ix2 = np.minimum(a[:, 2], b[:, 2])
+    iy2 = np.minimum(a[:, 3], b[:, 3])
+    inter = np.clip(ix2 - ix1, 0.0, None) * np.clip(iy2 - iy1, 0.0, None)
+    union = area_a + area_b - inter
+    iou = np.where(union > 0, inter / np.maximum(union, 1e-12), 0.0)
+    valid = (area_a > 0) & (area_b > 0)
+    return np.where(valid, iou, 0.0)
 
 
 def filter_label_trust(
@@ -43,7 +57,31 @@ def filter_label_trust(
     Trả về `(keep_mask, report)` với `report` gồm:
         `total`, `kept`, `retention_rate`, `dropped_missing`, `dropped_low_iou`, `dropped_ghost`.
     """
-    raise NotImplementedError("TODO CP2: filter_label_trust")
+    scores = np.asarray(gen_pack["verifier_scores"], dtype=float).ravel()
+    verifier = np.asarray(gen_pack["verifier_boxes"], dtype=float)
+    prompt = np.asarray(gen_pack["prompt_boxes"], dtype=float)
+    ghosts = np.asarray(gen_pack["ghost_count"]).ravel()
+    total = int(len(scores))
+
+    missing = (scores < min_score) | (box_area(verifier) <= 0.0)
+    iou = box_iou(prompt, verifier)
+    low_iou = (~missing) & (iou < min_iou)
+    ghost = (~missing) & (~low_iou) & (ghosts > max_ghosts)
+    keep_mask = ~(missing | low_iou | ghost)
+
+    dropped_missing = int(np.sum(missing))
+    dropped_low_iou = int(np.sum(low_iou))
+    dropped_ghost = int(np.sum(ghost))
+    kept = int(np.sum(keep_mask))
+    report = {
+        "total": total,
+        "kept": kept,
+        "retention_rate": float(kept / total) if total > 0 else 0.0,
+        "dropped_missing": dropped_missing,
+        "dropped_low_iou": dropped_low_iou,
+        "dropped_ghost": dropped_ghost,
+    }
+    return keep_mask, report
 
 
 def audit_filter_quality(
@@ -64,4 +102,29 @@ def audit_filter_quality(
         - "dirty_rejection_recall" : tỷ lệ mẫu bẩn (audit_is_clean == 0) đã bị loại thành công (1.0 nếu không có mẫu bẩn).
         - "residual_noise_rate"    : 1.0 - clean_precision_kept (0.0 nếu kept_in_audit == 0).
     """
-    raise NotImplementedError("TODO CP2: audit_filter_quality")
+    keep_mask = np.asarray(keep_mask, dtype=bool).ravel()
+    audit_mask = np.asarray(audit_mask, dtype=bool).ravel()
+    audit_is_clean = np.asarray(audit_is_clean).ravel().astype(int)
+
+    kept = keep_mask[audit_mask]
+    clean = audit_is_clean == 1
+    kept_in_audit = int(np.sum(kept))
+
+    if kept_in_audit > 0:
+        clean_precision_kept = float(np.mean(clean[kept]))
+    else:
+        clean_precision_kept = 0.0
+
+    dirty = ~clean
+    if int(np.sum(dirty)) > 0:
+        dirty_rejection_recall = float(np.mean(~kept[dirty]))
+    else:
+        dirty_rejection_recall = 1.0
+
+    residual_noise_rate = 1.0 - clean_precision_kept if kept_in_audit > 0 else 0.0
+    return {
+        "kept_in_audit": kept_in_audit,
+        "clean_precision_kept": clean_precision_kept,
+        "dirty_rejection_recall": dirty_rejection_recall,
+        "residual_noise_rate": residual_noise_rate,
+    }
